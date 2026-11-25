@@ -213,7 +213,7 @@ class OFMessageBuilder:
 def _parse_actions(buf: bytes, offset: int, actions_len: int) -> List[Dict[str, Any]]:
     """Parse OFPAction* list from action body bytes."""
     actions: List[Dict[str, Any]] = []
-    end = offset + actions_len
+    end = min(offset + actions_len, len(buf))
     while offset + 4 <= end:
         a_type, a_len = struct.unpack_from("!HH", buf, offset)
         if a_len < 4 or offset + a_len > end:
@@ -243,10 +243,13 @@ def _parse_flow_mod(raw: bytes) -> Optional[Dict[str, Any]]:
 
     # ── Parse OFPMatch (OXM) ──
     m_off = OFP_HEADER_SIZE + OFP_FLOW_MOD_SIZE0
+    if m_off + 4 > len(buf):
+        logger.warning("FlowMod too short for OFPMatch header (len=%d)", len(buf))
+        return None
     m_type, m_len = struct.unpack_from("!HH", buf, m_off)
-    m_off += 4
     match: Dict[str, Any] = {}
-    m_end = OFP_HEADER_SIZE + OFP_FLOW_MOD_SIZE0 + m_len
+    m_end = min(m_off + m_len, len(buf))
+    m_off += 4
     while m_off + 4 <= m_end:
         oxm = struct.unpack_from("!I", buf, m_off)[0]
         oxm_class = (oxm >> 16) & 0xFFFF
@@ -305,9 +308,11 @@ def _parse_packet_out(raw: bytes) -> Optional[Dict[str, Any]]:
     buf = raw
     buffer_id, in_port, actions_len = struct.unpack_from(
         OFP_PACKET_OUT_PACK_STR, buf, OFP_HEADER_SIZE)
-    data_offset = OFP_HEADER_SIZE + 16 + actions_len
+    actions_offset = OFP_HEADER_SIZE + 16
+    actions_len = min(actions_len, max(0, len(buf) - actions_offset))
+    data_offset = actions_offset + actions_len
     data = bytes(buf[data_offset:]) if data_offset < len(buf) else b""
-    actions = _parse_actions(buf, OFP_HEADER_SIZE + 16, actions_len)
+    actions = _parse_actions(buf, actions_offset, actions_len)
     return {"buffer_id": buffer_id, "in_port": in_port, "actions": actions, "data": data}
 
 
@@ -507,25 +512,31 @@ class OF13Client:
 
     def _recv_loop(self) -> None:
         """Background thread: read, reassemble, dispatch OF messages."""
-        while self._running and self.sock:
-            try:
-                data = self.sock.recv(4096)
-                if not data:
-                    logger.error("Controller closed connection")
+        try:
+            while self._running and self.sock:
+                try:
+                    data = self.sock.recv(4096)
+                    if not data:
+                        logger.error("Controller closed connection")
+                        break
+                    self._recv_buf.extend(data)
+                    self._process_buf()
+                except socket.timeout:
+                    self._check_keepalive()
+                    continue
+                except (ConnectionResetError, BrokenPipeError, OSError) as e:
+                    logger.error("OF recv error: %s", e)
                     break
-                self._recv_buf.extend(data)
-                self._process_buf()
-            except socket.timeout:
-                self._check_keepalive()
-                continue
-            except (ConnectionResetError, BrokenPipeError, OSError) as e:
-                logger.error("OF recv error: %s", e)
-                break
-        # ── Disconnected ──
-        self._running = False
-        self.state = "INIT"
-        if self.on_disconnect:
-            self.on_disconnect()
+                except struct.error as e:
+                    # Malformed message already removed from the buffer; drop it
+                    # and keep the connection alive instead of killing the thread.
+                    logger.error("Malformed OF message dropped: %s", e)
+        finally:
+            # ── Disconnected ──
+            self._running = False
+            self.state = "INIT"
+            if self.on_disconnect:
+                self.on_disconnect()
 
     def _process_buf(self) -> None:
         """Extract complete messages from receive buffer."""
